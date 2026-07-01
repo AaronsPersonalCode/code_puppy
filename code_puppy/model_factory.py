@@ -122,6 +122,23 @@ def _is_anthropic_model(model_name: str, model_config: dict[str, Any]) -> bool:
     return model_config.get("type") in _ANTHROPIC_MODEL_TYPES
 
 
+def _thinking_tags_profile(
+    model_name: str, model_config: dict[str, Any]
+) -> OpenAIModelProfile | None:
+    """Build an OpenAIModelProfile overriding thinking_tags, if needed.
+
+    Returns None when the model uses pydantic-ai's default ``<think>``/
+    ``</think>`` tags, so callers can pass this straight through as
+    ``profile=`` without an extra None-check.
+    """
+    from code_puppy.model_utils import get_thinking_tags
+
+    tags = get_thinking_tags(model_name, model_config)
+    if tags is None:
+        return None
+    return OpenAIModelProfile(thinking_tags=tags)
+
+
 def make_model_settings(
     model_name: str, max_tokens: int | None = None
 ) -> ModelSettings:
@@ -177,13 +194,46 @@ def make_model_settings(
     if not get_yolo_mode():
         model_settings_dict["parallel_tool_calls"] = False
 
-    # Default to clear_thinking=False for GLM-4.7 and GLM-5 models (preserved thinking)
-    if "glm-4.7" in model_name.lower() or "glm-5" in model_name.lower():
+    # GLM-4.5+ models: thinking.type / reasoning_effort are GLM-specific
+    # OpenAI-compatible request fields pydantic-ai doesn't know natively, so
+    # they have to ride along in extra_body to actually reach the API.
+    from code_puppy.model_utils import (
+        supports_glm_reasoning_effort,
+        supports_glm_thinking,
+    )
+
+    if supports_glm_thinking(model_name):
+        glm_extra_body = model_settings_dict.get("extra_body") or {}
+        thinking_type = effective_settings.get("thinking_type", "enabled")
         clear_thinking = effective_settings.get("clear_thinking", False)
-        model_settings_dict["thinking"] = {
-            "type": "enabled",
-            "clear_thinking": clear_thinking,
-        }
+
+        # Lilac's GLM proxy expects chat_template_kwargs instead of the
+        # raw thinking object that Zhipu's native API uses.
+        is_lilac = model_config.get("provider") == "lilac"
+        if is_lilac:
+            glm_extra_body["chat_template_kwargs"] = {
+                "enable_thinking": thinking_type != "disabled",
+                "clear_thinking": clear_thinking,
+            }
+        else:
+            glm_extra_body["thinking"] = {
+                "type": thinking_type,
+                "clear_thinking": clear_thinking,
+            }
+
+        # Only send reasoning_effort when thinking is enabled. When thinking
+        # is disabled, including reasoning_effort can cause some API proxies
+        # to interpret its mere presence as "enable reasoning",
+        # overriding the disabled flag.
+        if thinking_type != "disabled" and supports_glm_reasoning_effort(model_name):
+            glm_extra_body["reasoning_effort"] = effective_settings.get(
+                "glm_reasoning_effort", "max"
+            )
+        model_settings_dict["extra_body"] = glm_extra_body
+        # These aren't real ModelSettings/OpenAI fields - only extra_body is
+        # read downstream, so strip the raw keys to avoid dict clutter.
+        for key in ("thinking_type", "clear_thinking", "glm_reasoning_effort"):
+            model_settings_dict.pop(key, None)
 
     model_settings: ModelSettings = ModelSettings(**model_settings_dict)
 
@@ -574,7 +624,11 @@ class ModelFactory:
                 return None
 
             provider = make_openai_provider(provider_identity, api_key=api_key)
-            model = OpenAIChatModel(model_name=model_config["name"], provider=provider)
+            model = OpenAIChatModel(
+                model_name=model_config["name"],
+                provider=provider,
+                profile=_thinking_tags_profile(model_name, model_config),
+            )
             if "codex" in model_name:
                 model = OpenAIResponsesModel(
                     model_name=model_config["name"], provider=provider
@@ -748,7 +802,11 @@ class ModelFactory:
             if api_key:
                 provider_args["api_key"] = api_key
             provider = make_openai_provider(provider_identity, **provider_args)
-            model = OpenAIChatModel(model_name=model_config["name"], provider=provider)
+            model = OpenAIChatModel(
+                model_name=model_config["name"],
+                provider=provider,
+                profile=_thinking_tags_profile(model_name, model_config),
+            )
             if model_name == "chatgpt-gpt-5-codex":
                 model = OpenAIResponsesModel(model_config["name"], provider=provider)
             return model
@@ -881,7 +939,11 @@ class ModelFactory:
 
             provider = OpenRouterProvider(api_key=api_key)
 
-            return OpenAIChatModel(model_name=model_config["name"], provider=provider)
+            return OpenAIChatModel(
+                model_name=model_config["name"],
+                provider=provider,
+                profile=_thinking_tags_profile(model_name, model_config),
+            )
 
         elif model_type == "gemini_oauth":
             # Gemini OAuth models use the Code Assist API (cloudcode-pa.googleapis.com)

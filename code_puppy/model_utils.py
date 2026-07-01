@@ -10,7 +10,10 @@ Plugins can register:
 - ``get_model_system_prompt``: augment/override the system prompt for a model.
 """
 
+import re
 from dataclasses import dataclass
+
+_GLM_VERSION_RE = re.compile(r"glm-(\d+(?:\.\d+)?)")
 
 
 @dataclass
@@ -114,9 +117,9 @@ def supports_adaptive_thinking(
 ) -> bool:
     """Return whether a model should default to adaptive thinking.
 
-    Opus 4-6, Opus 4-7, Opus 4-8, and Sonnet 4-6 models support adaptive
-    thinking. Checks both the alias/key and the real model ID to handle Bedrock-style
-    names like ``us.anthropic.claude-opus-4-7``.
+    Opus 4-6, Opus 4-7, Opus 4-8, Sonnet 4-6, and Sonnet 5 models support
+    adaptive thinking. Checks both the alias/key and the real model ID to handle
+    Bedrock-style names like ``us.anthropic.claude-opus-4-7``.
 
     Args:
         model_name: The model alias/key (e.g. ``"bedrock-opus-4-7"``).
@@ -136,6 +139,8 @@ def supports_adaptive_thinking(
         "4-8-opus",
         "sonnet-4-6",
         "4-6-sonnet",
+        "sonnet-5",
+        "5-sonnet",
         "fable-5",
         "5-fable",
     )
@@ -147,8 +152,9 @@ def get_default_extended_thinking(
 ) -> str:
     """Return the default extended_thinking mode for an Anthropic model.
 
-    Opus 4-6, Opus 4-7, Opus 4-8, Sonnet 4-6, and Fable 5 models default to
-    ``"adaptive"`` thinking; all other Anthropic models default to ``"enabled"``.
+    Opus 4-6, Opus 4-7, Opus 4-8, Sonnet 4-6, Sonnet 5, and Fable 5 models
+    default to ``"adaptive"`` thinking; all other Anthropic models default to
+    ``"enabled"``.
 
     Args:
         model_name: The model alias/key (e.g. ``"bedrock-opus-4-7"``).
@@ -168,7 +174,7 @@ def should_use_anthropic_thinking_summary(
 ) -> bool:
     """Return whether Anthropic adaptive thinking should request summary display.
 
-    Anthropic's newer Opus 4.7+, Opus 4.8, and Fable 5 models require
+    Anthropic's newer Opus 4.7+, Opus 4.8, Sonnet 5, and Fable 5 models require
     ``display: \"summarized\"`` alongside ``thinking={"type": "adaptive"}``.
     """
     _SUMMARY_TAGS = (
@@ -176,6 +182,8 @@ def should_use_anthropic_thinking_summary(
         "4-7-opus",
         "opus-4-8",
         "4-8-opus",
+        "sonnet-5",
+        "5-sonnet",
         "fable-5",
         "5-fable",
     )
@@ -183,3 +191,81 @@ def should_use_anthropic_thinking_summary(
     if actual_model_id:
         candidates.append(actual_model_id.lower())
     return any(tag in c for c in candidates for tag in _SUMMARY_TAGS)
+
+
+def get_glm_version(model_name: str) -> float | None:
+    """Extract the numeric GLM/Zhipu version embedded in a model name.
+
+    Model aliases are messy (``zai-glm-5.1-api``, ``GLM-4.5-AIR-CODING``,
+    ``lilac-zai-org-glm-5.1``) so we pattern-match ``glm-<digits>`` wherever
+    it shows up rather than relying on prefix/suffix assumptions.
+
+    Returns:
+        The version as a float (e.g. ``5.1``), or ``None`` if the name
+        doesn't look like a GLM model at all.
+    """
+    match = _GLM_VERSION_RE.search(model_name.lower())
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def supports_glm_thinking(model_name: str) -> bool:
+    """GLM-4.5 and newer expose the ``thinking.type`` deep-thinking toggle.
+
+    Per Zhipu's docs: GLM-5.2/5.1/5/5-Turbo/5V-Turbo/4.6/4.5 auto-decide
+    whether to think, while GLM-4.7 and GLM-4.5V use forced thinking (the
+    setting still round-trips, the server just won't honor "disabled").
+    """
+    version = get_glm_version(model_name)
+    return version is not None and version >= 4.5
+
+
+def supports_glm_reasoning_effort(model_name: str) -> bool:
+    """Only GLM-5.2 and newer support the ``reasoning_effort`` parameter."""
+    version = get_glm_version(model_name)
+    return version is not None and version >= 5.2
+
+
+def get_thinking_tags(
+    model_name: str, model_config: dict | None = None
+) -> tuple[str, str] | None:
+    """Return the (start, end) tag pair a model wraps reasoning output in.
+
+    pydantic-ai defaults every model's ``ModelProfile.thinking_tags`` to
+    ``('<think>', '</think>')``, which covers the vast majority of
+    reasoning models (DeepSeek-R1, Qwen, GLM, etc). This only needs to
+    return something when a model deviates from that default. Two ways
+    to opt in, checked in order:
+
+    1. Explicit ``"thinking_tags": [start, end]`` in the model's config
+       entry - lets anyone fix a quirky endpoint via extra_models.json
+       without touching code.
+    2. Known proxy-specific quirks hardcoded here. Lilac's hosted
+       MiniMax-M3 proxy remaps reasoning into ``<mm:think>...</mm:think>``
+       instead of forwarding the model's native ``<think>`` tags -- this
+       is a lilac-the-proxy quirk, NOT a MiniMax-the-model one, so it's
+       scoped to ``provider == "lilac"`` and must not fire for MiniMax
+       served directly or through any other provider.
+
+    Returns ``None`` when the pydantic-ai default should be left alone.
+    """
+    if model_config:
+        override = model_config.get("thinking_tags")
+        if override and len(override) == 2:
+            return (str(override[0]), str(override[1]))
+
+    is_lilac = bool(model_config) and model_config.get("provider") == "lilac"
+    if is_lilac:
+        candidates = [model_name.lower()]
+        actual_id = (model_config or {}).get("name")
+        if actual_id:
+            candidates.append(actual_id.lower())
+
+        if any("minimax" in c for c in candidates):
+            return ("<mm:think>", "</mm:think>")
+
+    return None
